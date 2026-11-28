@@ -4,7 +4,7 @@ from calibre.ebooks.metadata.sources.base import Option, Source
 class KoboMetadata(Source):
     name = "Kobo Metadata"
     author = "NotSimone"
-    version = (1, 14, 0)
+    version = (1, 14, 1)
     minimum_calibre_version = (5, 0, 0)
     description = _("Downloads metadata and covers from Kobo")
 
@@ -208,6 +208,8 @@ class KoboMetadata(Source):
         timeout=30,
         get_best_cover=False,
     ) -> None:
+        if abort.is_set():
+            return
         cover_url = None if identifiers.get("isbn") else self.get_cached_cover_url(identifiers)
         if not cover_url:
             log.info("KoboMetadata::download_cover: No cached url found, running identify")
@@ -218,6 +220,8 @@ class KoboMetadata(Source):
             log.error("KoboMetadata::download_cover: Could not get cover")
             return
 
+        if abort.is_set():
+            return
         try:
             cover = self._impl.get_cover(cover_url, timeout)
             result_queue.put((self, cover))

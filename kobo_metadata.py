@@ -158,7 +158,11 @@ class KoboMetadataImpl:
 
     def get_cover(self, cover_url: str, timeout: int) -> bytes:
         session = self._get_session()
-        return session.get(cover_url, timeout=timeout).content
+        response = session.get(cover_url, timeout=timeout)
+        response.raise_for_status()
+        if not response.headers.get("Content-Type", "").lower().startswith("image/"):
+            raise ValueError("Kobo cover response is not an image")
+        return response.content
 
     def _get_session(self) -> requests.Session:
         if self.session is None:
@@ -582,7 +586,9 @@ class KoboMetadataImpl:
         )
         if cover_elements:
             # Sample: https://cdn.kobo.com/book-images/44f0e8b9-3338-4d1c-bd6e-e88e82cb8fad/353/569/90/False/holly-23.jpg
-            cover_url = "https:" + cover_elements[0].get("src")
+            cover_url = cover_elements[0].get("src") or ""
+            if cover_url.startswith("//"):
+                cover_url = "https:" + cover_url
             if prefs["resize_cover"]:
                 # Change the resolution from 353x569 to maximum_cover_size (default 1650x2200)
                 # Kobo will resize to match the width and have the correct aaspect ratio
