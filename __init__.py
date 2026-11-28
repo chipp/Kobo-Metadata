@@ -71,6 +71,8 @@ class KoboMetadata(Source):
     }
 
     options = (
+        Option("use_camoufox", "bool", True, _("Use calibre's Camoufox browser (9.17+)"),
+               _("Use calibre's browser for Kobo pages when available.")),
         Option(
             "country",
             "choices",
@@ -142,6 +144,14 @@ class KoboMetadata(Source):
         ),
     )
 
+    @property
+    def uses_camoufox_worker(self):
+        try:
+            from calibre.web.automate.recipes import Browser
+            return self.prefs.get("use_camoufox", True) and Browser is not None
+        except ImportError:
+            return False
+
     _impl = None
 
     def __init__(self, *args, **kwargs):
@@ -185,7 +195,7 @@ class KoboMetadata(Source):
         identifiers={},
         timeout=30,
     ) -> None:
-        self._impl.identify(result_queue, title, authors, identifiers, self.prefs, timeout, log)
+        self._impl.run_identify(result_queue, title, authors, identifiers, self.prefs, timeout, log, abort)
 
     def download_cover(
         self,
@@ -201,7 +211,7 @@ class KoboMetadata(Source):
         cover_url = self.get_cached_cover_url(identifiers)
         if not cover_url:
             log.info("KoboMetadata::download_cover: No cached url found, running identify")
-            cover_url = self._impl.get_cover_url(title, authors, identifiers, self.prefs, timeout, log)
+            cover_url = self._impl.run_cover_url(title, authors, identifiers, self.prefs, timeout, log, abort)
 
         # If we still dont have the cover, its over
         if not cover_url:

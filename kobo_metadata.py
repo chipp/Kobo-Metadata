@@ -25,6 +25,28 @@ class KoboMetadataImpl:
     def __init__(self, plugin):
         self.plugin = plugin
 
+    def _run_with_browser(self, fn, args, abort):
+        self.abort = abort
+        self.browser = None
+        if self.plugin.prefs.get("use_camoufox", True):
+            try:
+                from calibre.web.automate.recipes import Browser
+                self.browser = Browser(warmup=False, max_tabs=1)
+            except ImportError:
+                pass
+        try:
+            return fn(*args)
+        finally:
+            if self.browser is not None:
+                self.browser.shutdown()
+                self.browser = None
+
+    def run_identify(self, *args):
+        return self._run_with_browser(self.identify, args[:-1], args[-1])
+
+    def run_cover_url(self, *args):
+        return self._run_with_browser(self.get_cover_url, args[:-1], args[-1])
+
     def _get_url_language_component(self, prefs : Dict[str, Any]) -> str:
         language = prefs["language"]
         if language == "all":
@@ -148,27 +170,35 @@ class KoboMetadataImpl:
 
     # Returns [lxml html element, is search result]
     def _get_webpage(self, url: str, timeout: int, log: Log) -> Tuple[Optional[html.Element], bool]:
-        session = self._get_session()
-        try:
-            attempts = 0
-            while attempts < 15:
-                resp = session.get(url, timeout=timeout)
-                page = html.fromstring(resp.text)
-                # If we failed to get past the cloudflare protection, we get a page with one of these classes
-                if (
-                    not page.xpath("//form[@class='challenge-form']")
-                    and not page.xpath("//form[@id='challenge-form']")
-                    and not page.xpath("//span[@id='challenge-error-text']")
-                ):
-                    is_search = "/search?" in resp.url
-                    return (page, is_search)
-                log.info(f"KoboMetadata::get_webpage: Could not defeat cloudflare protection - trying again for {url}")
-                attempts += 1
-                time.sleep(1.0)
-            log.error(f"KoboMetadata::get_webpage: Could not defeat cloudflare protection - giving up for {url}")
+        if getattr(self, "abort", None) and self.abort.is_set():
             return (None, False)
+        if getattr(self, "browser", None) is not None:
+            try:
+                log.info("KoboMetadata: using calibre's Camoufox browser")
+                with self.browser.open(url, timeout=timeout) as response:
+                    data, final_url = response.read(), response.geturl()
+                page = html.fromstring(data)
+                if page.xpath("//form[@id='challenge-form' or contains(@class, 'challenge-form')] | //span[@id='challenge-error-text']"):
+                    log.error("KoboMetadata: access denied or challenge received; stopping")
+                    self.access_denied = True
+                    return (None, False)
+                return (page, "/search?" in final_url)
+            except Exception as e:
+                log.error(f"KoboMetadata: browser request failed: {e}")
+                self.access_denied = True
+                return (None, False)
+        try:
+            response = self._get_session().get(url, timeout=timeout)
+            response.raise_for_status()
+            page = html.fromstring(response.content)
+            if page.xpath("//form[@id='challenge-form' or contains(@class, 'challenge-form')] | //span[@id='challenge-error-text']"):
+                self.access_denied = True
+                log.error("KoboMetadata: access denied or challenge received; stopping")
+                return (None, False)
+            return (page, "/search?" in response.url)
         except Exception as e:
-            log.error(f"KoboMetadata::get_webpage: Got exception while opening url: {e}")
+            self.access_denied = True
+            log.error(f"KoboMetadata: request failed: {e}")
             return (None, False)
 
     def _perform_isbn_search(
