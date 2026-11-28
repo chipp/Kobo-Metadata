@@ -208,7 +208,7 @@ class KoboMetadata(Source):
         timeout=30,
         get_best_cover=False,
     ) -> None:
-        cover_url = self.get_cached_cover_url(identifiers)
+        cover_url = None if identifiers.get("isbn") else self.get_cached_cover_url(identifiers)
         if not cover_url:
             log.info("KoboMetadata::download_cover: No cached url found, running identify")
             cover_url = self._impl.run_cover_url(title, authors, identifiers, self.prefs, timeout, log, abort)

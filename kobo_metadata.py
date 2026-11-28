@@ -89,17 +89,21 @@ class KoboMetadataImpl:
         isbn = check_isbn(identifiers.get("isbn", None))
         kobo = identifiers.get("kobo", None)
 
-        if kobo:
+        if identifiers.get("isbn") and not isbn:
+            log.info("KoboMetadata: invalid ISBN; stopping")
+            return
+
+        if kobo and not isbn:
             log.info(f"Searching with Kobo ID: {kobo}")
             id_urls.append(self.get_kobo_url(kobo, prefs))
 
         if isbn:
             log.info(f"Searching with ISBN: {isbn}")
-            id_urls.append(self.get_kobo_url(isbn, prefs))
+            id_urls.extend(self._perform_isbn_search(isbn, 10, prefs, timeout, log))
 
         if id_urls:
             unique_id_urls = list(dict.fromkeys(id_urls))
-            fetched_metadata = self._fetch_metadata(unique_id_urls, prefs, timeout, log)
+            fetched_metadata = self._fetch_metadata(unique_id_urls, prefs, timeout, log, isbn)
 
             if fetched_metadata:
                 log.info(f"Found {len(fetched_metadata)} match(es) using identifiers. Prioritizing these results.")
@@ -107,7 +111,7 @@ class KoboMetadataImpl:
                     result_queue.put(metadata)
                 return
 
-        if self.access_denied or (getattr(self, "abort", None) and self.abort.is_set()):
+        if isbn or self.access_denied or (getattr(self, "abort", None) and self.abort.is_set()):
             return
         # If no identifiers were provided, or they yielded no results, fall back to a general search.
         log.info("No matches found with identifiers, falling back to general search.")
@@ -132,31 +136,24 @@ class KoboMetadataImpl:
         log: Log,
     ) -> str:
         log.info(f"KoboMetadata::get_cover_url: title: {title}, authors: {authors}, identifiers: {identifiers}")
+        if identifiers.get("isbn"):
+            results = Queue()
+            self.identify(results, title, authors, identifiers, prefs, timeout, log)
+            if results.empty():
+                return ""
+            metadata = results.get()
+            return self.plugin.cached_identifier_to_cover_url(metadata.isbn) or ""
         urls = []
-
-        isbn = check_isbn(identifiers.get("isbn", None))
-        if isbn:
-            urls.extend(self._perform_isbn_search(isbn, 1, prefs, timeout, log))
-
-        kobo = identifiers.get("kobo", None)
+        kobo = identifiers.get("kobo")
         if kobo:
             urls.append(self.get_kobo_url(kobo, prefs))
-
-        # Only go looking for more matches if we couldn't match isbn
-        if not urls and not self.access_denied:
-            log.error("KoboMetadata::get_cover_url:: No identifier - performing search")
+        else:
             urls.extend(self._perform_search(title, authors, 1, prefs, timeout, log))
-
         if not urls:
-            log.error("KoboMetadata::get_cover_url:: No search results")
             return ""
-
-        url = urls[0]
-        page, is_search = self._get_webpage(url, timeout, log)
+        page, is_search = self._get_webpage(urls[0], timeout, log)
         if page is None or is_search:
-            log.info(f"KoboMetadata::get_cover_url: Could not get url: {url}")
             return ""
-
         return self._parse_book_page_for_cover(page, prefs, log)
 
     def get_cover(self, cover_url: str, timeout: int) -> bytes:
@@ -232,7 +229,7 @@ class KoboMetadataImpl:
         log.info(f"KoboMetadata::perform_search: Searching with query: {query}")
         return self._perform_query(query, max_matches, prefs, timeout, log)
 
-    def _fetch_metadata(self, urls: List[str], prefs: Dict[str, Any], timeout: int, log: Log) -> List[Metadata]:
+    def _fetch_metadata(self, urls: List[str], prefs: Dict[str, Any], timeout: int, log: Log, expected_isbn=None) -> List[Metadata]:
         results = []
         index = 0
         for url in urls:
@@ -249,7 +246,14 @@ class KoboMetadataImpl:
                 log.error(f"KoboMetadata::fetch_metadata: Got exception looking up metadata: {e} - skipping")
                 continue
 
+            if metadata and expected_isbn and check_isbn(metadata.isbn) != expected_isbn:
+                log.info(f"KoboMetadata: rejecting edition with ISBN {metadata.isbn}; expected {expected_isbn}")
+                continue
             if metadata:
+                cover_url = self._parse_book_page_for_cover(page, prefs, log)
+                identifier = metadata.isbn or metadata.identifiers.get("kobo")
+                if cover_url and identifier:
+                    self.plugin.cache_identifier_to_cover_url(identifier, cover_url)
                 metadata.source_relevance = index
                 results.append(metadata)
             else:
@@ -334,11 +338,6 @@ class KoboMetadataImpl:
             metadata = self._parse_new_book_page(page, prefs, log)
         else:
             metadata = self._parse_old_book_page(page, prefs, log)
-
-        cover_url = self._parse_book_page_for_cover(page, prefs, log)
-        identifier = metadata.isbn if metadata.isbn else metadata.identifiers.get("kobo", None)
-        if cover_url and identifier:
-            self.plugin.cache_identifier_to_cover_url(identifier, cover_url)
 
         blacklisted_title = self._check_title_blacklist(metadata.title, prefs, log)
         if blacklisted_title:
