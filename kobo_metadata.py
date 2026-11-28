@@ -27,6 +27,8 @@ class KoboMetadataImpl:
 
     def _run_with_browser(self, fn, args, abort):
         self.abort = abort
+        self.deadline = time.monotonic() + args[-2]
+        self.access_denied = False
         self.browser = None
         if self.plugin.prefs.get("use_camoufox", True):
             try:
@@ -42,10 +44,12 @@ class KoboMetadataImpl:
                 self.browser = None
 
     def run_identify(self, *args):
-        return self._run_with_browser(self.identify, args[:-1], args[-1])
+        worker = KoboMetadataImpl(self.plugin)
+        return worker._run_with_browser(worker.identify, args[:-1], args[-1])
 
     def run_cover_url(self, *args):
-        return self._run_with_browser(self.get_cover_url, args[:-1], args[-1])
+        worker = KoboMetadataImpl(self.plugin)
+        return worker._run_with_browser(worker.get_cover_url, args[:-1], args[-1])
 
     def _get_url_language_component(self, prefs : Dict[str, Any]) -> str:
         language = prefs["language"]
@@ -103,6 +107,8 @@ class KoboMetadataImpl:
                     result_queue.put(metadata)
                 return
 
+        if self.access_denied or (getattr(self, "abort", None) and self.abort.is_set()):
+            return
         # If no identifiers were provided, or they yielded no results, fall back to a general search.
         log.info("No matches found with identifiers, falling back to general search.")
         search_urls = self._perform_search(title, authors, prefs["num_matches"], prefs, timeout, log)
@@ -137,7 +143,7 @@ class KoboMetadataImpl:
             urls.append(self.get_kobo_url(kobo, prefs))
 
         # Only go looking for more matches if we couldn't match isbn
-        if not urls:
+        if not urls and not self.access_denied:
             log.error("KoboMetadata::get_cover_url:: No identifier - performing search")
             urls.extend(self._perform_search(title, authors, 1, prefs, timeout, log))
 
@@ -170,7 +176,12 @@ class KoboMetadataImpl:
 
     # Returns [lxml html element, is search result]
     def _get_webpage(self, url: str, timeout: int, log: Log) -> Tuple[Optional[html.Element], bool]:
-        if getattr(self, "abort", None) and self.abort.is_set():
+        if self.access_denied or (getattr(self, "abort", None) and self.abort.is_set()):
+            return (None, False)
+        timeout = min(timeout, self.deadline - time.monotonic())
+        if timeout <= 0:
+            log.info("KoboMetadata: request deadline reached")
+            self.access_denied = True
             return (None, False)
         if getattr(self, "browser", None) is not None:
             try:
@@ -215,6 +226,9 @@ class KoboMetadataImpl:
         self, title: str, authors: List[str], max_matches: int, prefs: Dict[str, Any], timeout: int, log: Log
     ) -> List[str]:
         query = self._generate_query(title, authors, prefs)
+        if not query.strip():
+            log.info("KoboMetadata: empty search query, stopping")
+            return []
         log.info(f"KoboMetadata::perform_search: Searching with query: {query}")
         return self._perform_query(query, max_matches, prefs, timeout, log)
 
@@ -222,6 +236,8 @@ class KoboMetadataImpl:
         results = []
         index = 0
         for url in urls:
+            if self.access_denied or (getattr(self, "abort", None) and self.abort.is_set()):
+                break
             log.info(f"KoboMetadata::fetch_metadata: Looking up metadata with url: {url}")
             try:
                 page, is_search = self._get_webpage(url, timeout, log)
@@ -246,7 +262,7 @@ class KoboMetadataImpl:
         # Kobo search doesn't do a great job of matching numbers
         title = " ".join(
             x.lstrip("0") if prefs["remove_leading_zeroes"] else x
-            for x in self.plugin.get_title_tokens(title, strip_joiners=False, strip_subtitle=False)
+            for x in self.plugin.get_title_tokens(title or "", strip_joiners=False, strip_subtitle=False)
         )
 
         if authors and prefs["use_author"]:
